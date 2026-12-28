@@ -1,8 +1,38 @@
+use crate::color::{MpicRgb888, MpicYuv666};
 use crate::lz::CompressionLevel;
-use crate::{chunk, demosaic_uv, mosaic_uv};
+use crate::{Decoder, Encoder, chunk, demosaic_uv, mosaic_uv};
 use alloc::vec::Vec as VecA;
 use core::mem::swap;
 use heapless::Vec as VecH;
+
+fn check_rgb_bottom_edge(width: u32, height: u32) {
+    // Distinct gray rows keep chroma constant and expose misplaced scanlines.
+    let mut input = VecA::new();
+    let mut expected = VecA::new();
+    for y in 0..height {
+        let gray = (y * 12) as u8;
+        let yuv = MpicYuv666::from_rgb(MpicRgb888::new(gray, gray, gray));
+        let rgb = MpicRgb888::from_yuv(yuv);
+        for _ in 0..width {
+            input.extend_from_slice(&[gray; 3]);
+            expected.extend_from_slice(&[rgb.r, rgb.g, rgb.b]);
+        }
+    }
+
+    let data = Encoder::encode2(&input, width, height, CompressionLevel::Fast).unwrap();
+    let decoded = Decoder::<()>::new(&data).unwrap().decode().unwrap();
+    assert_eq!(decoded, expected);
+}
+
+#[test]
+fn rgb_bottom_edge_landscape() {
+    check_rgb_bottom_edge(16, 9);
+}
+
+#[test]
+fn rgb_bottom_edge_portrait() {
+    check_rgb_bottom_edge(8, 17);
+}
 
 #[test]
 fn mosaic() {

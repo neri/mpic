@@ -98,7 +98,7 @@ impl<'a, T> Decoder<'a, T> {
         }
         if h7 > 0 {
             for x8 in (0..w8).step_by(8) {
-                cursor += self._decode_edge(output, cursor, width, x8, w8, 8, h7)?;
+                cursor += self._decode_edge(output, cursor, width, x8, h8, 8, h7)?;
             }
             if w7 > 0 {
                 self._decode_edge(output, cursor, width, w8, h8, w7, h7)?;
