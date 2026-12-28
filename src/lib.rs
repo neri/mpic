@@ -11,6 +11,14 @@
 //! - Designed for 16bpp color images and supports `embedded-graphics`; add `features = ["embedded"]` to Cargo.toml.
 //! - Support for `no_std`, No `alloc` is needed for decoding.
 //!
+//! ### Format versions
+//!
+//! Enable the `v2` feature to read V2 files and write them with
+//! `Encoder::encode_v2` (requires `alloc`) or `Encoder::encode_to_writer_v2`.
+//! Legacy encoders continue to emit limited-range V0/V1. V2 uses full-range
+//! YUV666 and rounds chroma once per 2×2 cell. Each block independently
+//! selects LZ, 6-bit compaction or delta packing.
+//!
 //! ### Suitability
 //!
 //! - Good for:
@@ -46,6 +54,8 @@ pub use encode::*;
 
 mod chunk;
 pub mod color;
+#[cfg(feature = "v2")]
+mod delta;
 
 #[path = "lz/lz.rs"]
 pub mod lz;
@@ -72,6 +82,8 @@ pub enum DecodeError {
     InvalidInput,
     /// Data is corrupted or cannot be decoded.
     InvalidData,
+    /// The output buffer exceeds the allocation limit or could not be allocated.
+    AllocationFailed,
 }
 
 /// File header for MPIC format.
@@ -187,11 +199,18 @@ impl FileHeader {
 pub struct Version(pub u8);
 
 impl Version {
-    /// Current version
+    /// Highest version supported by this build.
+    #[cfg(not(feature = "v2"))]
     pub const CURRENT: Self = Self::V1;
+    /// Highest version supported by this build.
+    #[cfg(feature = "v2")]
+    pub const CURRENT: Self = Self::V2;
 
     /// Version 0: Only supports images with width and height that are multiples of 8.
     pub const V0: Self = Self(0);
-    /// Version 1: Current version
+    /// Version 1: Allows partial edge blocks.
     pub const V1: Self = Self(1);
+    /// Version 2: Full-range YUV666 with optional per-block delta packing.
+    #[cfg(feature = "v2")]
+    pub const V2: Self = Self(2);
 }

@@ -1,9 +1,9 @@
 use crate::color::{MpicRgb888, MpicYuv666};
 use crate::lz::CompressionLevel;
 use crate::{Decoder, Encoder, chunk, demosaic_uv, mosaic_uv};
-use alloc::vec::Vec as VecA;
 use core::mem::swap;
 use heapless::Vec as VecH;
+use std::vec::Vec as VecA;
 
 fn check_rgb_bottom_edge(width: u32, height: u32) {
     // Distinct gray rows keep chroma constant and expose misplaced scanlines.
@@ -19,8 +19,16 @@ fn check_rgb_bottom_edge(width: u32, height: u32) {
         }
     }
 
-    let data = Encoder::encode2(&input, width, height, CompressionLevel::Fast).unwrap();
-    let decoded = Decoder::<()>::new(&data).unwrap().decode().unwrap();
+    let mut data = VecA::new();
+    Encoder::encode_to_writer2(&input, width, height, CompressionLevel::Fast, |b| {
+        data.extend_from_slice(b)
+    })
+    .unwrap();
+    let mut decoded = vec![0; input.len()];
+    Decoder::<()>::new(&data)
+        .unwrap()
+        .decode_to_slice(&mut decoded)
+        .unwrap();
     assert_eq!(decoded, expected);
 }
 
@@ -96,6 +104,7 @@ macro_rules! test_compress {
             chunk::decompress(&vec1, &mut vec2).unwrap();
             assert_eq!(&source, vec2.as_slice());
 
+            #[cfg(feature = "alloc")]
             for level in [
                 CompressionLevel::Fast,
                 CompressionLevel::Default,

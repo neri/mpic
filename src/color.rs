@@ -33,6 +33,7 @@ impl MpicRgb888 {
         Self { r, g, b }
     }
 
+    /// Convert limited-range V0/V1 samples.
     #[inline]
     pub fn from_yuv(yuv: MpicYuv666) -> Self {
         MpicRgb666::from_yuv(yuv).into_rgb888()
@@ -45,23 +46,23 @@ impl MpicRgb666 {
         Self { r, g, b }
     }
 
+    /// Convert limited-range V0/V1 samples.
     #[inline]
     pub fn from_yuv(yuv: MpicYuv666) -> Self {
-        let y = u6_to_u8(yuv.y.wrapping_sub(4)) as i32;
-        let u = (u6_to_u8(yuv.u) as i32).wrapping_sub(128);
-        let v = (u6_to_u8(yuv.v) as i32).wrapping_sub(128);
+        Chroma::limited(yuv.u, yuv.v).rgb(yuv.y, false)
+    }
 
-        let r = ((298 * y + 409 * v + 128).wrapping_shr(10)).max(0).min(63);
-        let g = ((298 * y - 100 * u - 208 * v + 128).wrapping_shr(10))
-            .max(0)
-            .min(63);
-        let b = ((298 * y + 516 * u + 128).wrapping_shr(10)).max(0).min(63);
+    /// Convert full-range V2 samples to RGB666.
+    #[cfg(feature = "v2")]
+    #[inline]
+    pub fn from_full_range(yuv: MpicYuv666) -> Self {
+        Chroma::full(yuv.u, yuv.v).rgb(yuv.y, true)
+    }
 
-        Self {
-            r: r as u8,
-            g: g as u8,
-            b: b as u8,
-        }
+    /// Pack red in bits 15..11, green in 10..5 and blue in 4..0.
+    #[inline]
+    pub const fn into_rgb565(self) -> u16 {
+        ((self.r as u16 >> 1) << 11) | ((self.g as u16) << 5) | (self.b as u16 >> 1)
     }
 
     #[inline]
@@ -89,12 +90,45 @@ impl MpicRgb666 {
     }
 }
 
+// RGB offsets shared by a 2×2 cell. Use ten fractional bits for both
+// ranges, scaling the V2 coefficients by four to preserve its rounding.
+pub(crate) struct Chroma(i32, i32, i32);
+
+impl Chroma {
+    #[inline]
+    pub(crate) fn limited(u: u8, v: u8) -> Self {
+        let u = i32::from(u6_to_u8(u)) - 128;
+        let v = i32::from(u6_to_u8(v)) - 128;
+        Self(409 * v, -100 * u - 208 * v, 516 * u)
+    }
+
+    #[cfg(feature = "v2")]
+    #[inline]
+    pub(crate) fn full(u: u8, v: u8) -> Self {
+        let u = i32::from(u) - 32;
+        let v = i32::from(v) - 32;
+        Self(4 * 359 * v, -4 * 88 * u - 4 * 183 * v, 4 * 454 * u)
+    }
+
+    #[inline]
+    pub(crate) fn rgb(&self, y: u8, full: bool) -> MpicRgb666 {
+        let y = if full {
+            1024 * i32::from(y) + 512
+        } else {
+            298 * i32::from(u6_to_u8(y.wrapping_sub(4))) + 128
+        };
+        let channel = |offset: i32| ((y + offset) >> 10).clamp(0, 63) as u8;
+        MpicRgb666::new(channel(self.0), channel(self.1), channel(self.2))
+    }
+}
+
 impl MpicYuv666 {
     #[inline]
     pub const fn new(y: u8, u: u8, v: u8) -> Self {
         Self { y, u, v }
     }
 
+    /// Quantize a single pixel for V0/V1.
     #[inline]
     pub const fn from_rgb(rgb: MpicRgb888) -> Self {
         let r = rgb.r as i32;
@@ -111,6 +145,24 @@ impl MpicYuv666 {
             v: v.wrapping_shr(2) as u8,
         }
     }
+}
+
+/// Convert a V2 chroma cell. Sum RGB first so both chroma components
+/// are rounded only once, after averaging all four pixels.
+#[cfg(feature = "v2")]
+pub(crate) fn full_range_cell(pixels: [MpicRgb888; 4]) -> ([u8; 4], u8, u8) {
+    let (mut r, mut g, mut b) = (0, 0, 0);
+    let luma = pixels.map(|pixel| {
+        let (red, green, blue) = (i32::from(pixel.r), i32::from(pixel.g), i32::from(pixel.b));
+        r += red;
+        g += green;
+        b += blue;
+        ((76 * red + 148 * green + 29 * blue + 512) >> 10) as u8
+    });
+    let chroma = |sum: i32| (((sum + 2048) >> 12) + 32).clamp(0, 63) as u8;
+    let u = chroma(-43 * r - 83 * g + 126 * b);
+    let v = chroma(126 * r - 106 * g - 20 * b);
+    (luma, u, v)
 }
 
 impl From<MpicRgb888> for MpicYuv666 {
@@ -273,5 +325,35 @@ fn rgb_yuv() {
     assert_eq!(
         (min_y, min_u, min_v, max_y, max_u, max_v),
         (4, 4, 4, 58, 60, 60)
+    );
+}
+
+#[cfg(feature = "v2")]
+#[test]
+fn full_range_chroma_is_rounded_once() {
+    let black = MpicRgb888::new(0, 0, 0);
+    let blue = MpicRgb888::new(0, 0, 255);
+    let red = MpicRgb888::new(255, 0, 0);
+    let green = MpicRgb888::new(0, 255, 0);
+    let white = MpicRgb888::new(255, 255, 255);
+    assert_eq!(
+        full_range_cell([red, green, blue, white]),
+        ([19, 37, 7, 63], 32, 32)
+    );
+    assert_eq!(full_range_cell([blue; 4]), ([7; 4], 63, 27));
+    assert_eq!(full_range_cell([red; 4]), ([19; 4], 21, 63));
+
+    // Two small positive U offsets round to +1 separately, but their
+    // average across the cell is below half a step.
+    let faint = MpicRgb888::new(0, 0, 5);
+    assert_eq!(
+        full_range_cell([faint, faint, black, black]),
+        ([0; 4], 32, 32)
+    );
+    // A single blue sample has a negative V contribution. Truncating
+    // before averaging would give a different result.
+    assert_eq!(
+        full_range_cell([blue, black, black, black]),
+        ([7, 0, 0, 0], 40, 31)
     );
 }

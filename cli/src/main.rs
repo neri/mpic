@@ -2,6 +2,8 @@
 
 use std::{
     env,
+    fs::File,
+    io::{BufWriter, ErrorKind, Write},
     path::{Path, PathBuf},
     process::exit,
 };
@@ -13,8 +15,24 @@ enum Format {
 }
 
 fn main() {
-    let mut args = env::args();
-    let _ = args.next().unwrap();
+    let mut args = env::args().skip(1).peekable();
+    let mut force = false;
+    #[cfg(feature = "v2")]
+    let mut v2 = false;
+    while let Some(arg) = args.peek() {
+        match arg.as_str() {
+            "--force" => force = true,
+            #[cfg(feature = "v2")]
+            "--v2" => v2 = true,
+            "--" => {
+                args.next();
+                break;
+            }
+            _ if arg.starts_with('-') => usage(),
+            _ => break,
+        }
+        args.next();
+    }
 
     let input = match args.next() {
         Some(v) => PathBuf::from(v),
@@ -37,6 +55,9 @@ fn main() {
             _ => input.with_extension(mpic::PREFERRED_FILE_EXT),
         });
 
+    if args.next().is_some() {
+        usage();
+    }
     let ext = output.extension().expect("unknown file extention");
     let output_format = match ext {
         _ if ext == mpic::PREFERRED_FILE_EXT => Format::MPic,
@@ -54,7 +75,10 @@ fn main() {
         Format::MPic => {
             let decoder = mpic::Decoder::<()>::new(read_data.as_slice()).unwrap();
             let info = decoder.info();
-            let raw_image = decoder.decode().expect("cannot decode input file");
+            let raw_image = decoder.decode().unwrap_or_else(|err| {
+                eprintln!("{}: cannot decode input file ({err:?})", input.display());
+                exit(1);
+            });
             image::DynamicImage::ImageRgb8(
                 image::RgbImage::from_raw(info.width(), info.height(), raw_image).unwrap(),
             )
@@ -62,27 +86,58 @@ fn main() {
         Format::Raw => unreachable!(),
     };
 
+    // Reserve the destination atomically, including for image encoders.
+    let open = || {
+        let result = if force {
+            File::create(&output)
+        } else {
+            File::create_new(&output)
+        };
+        result.unwrap_or_else(|err| {
+            if err.kind() == ErrorKind::AlreadyExists {
+                eprintln!(
+                    "{} already exists. Use --force to overwrite.",
+                    output.display()
+                );
+            } else {
+                eprintln!("{}: {err}", output.display());
+            }
+            exit(1);
+        })
+    };
     match output_format {
-        Format::Image(format) => dynamic_image
-            .save_with_format(&output, format)
-            .expect("cannot write output"),
+        Format::Image(format) => {
+            let mut writer = BufWriter::new(open());
+            dynamic_image
+                .write_to(&mut writer, format)
+                .expect("cannot write output");
+            writer.flush().expect("cannot flush output");
+        }
         Format::MPic => {
             let rgb = dynamic_image.to_rgb8();
             let raw_image = rgb.as_raw();
 
-            let output_buf = mpic::Encoder::encode2(
-                &raw_image,
+            #[cfg(feature = "v2")]
+            let encode = if v2 {
+                mpic::Encoder::encode_v2
+            } else {
+                mpic::Encoder::encode2
+            };
+            #[cfg(not(feature = "v2"))]
+            let encode = mpic::Encoder::encode2;
+            let output_buf = encode(
+                raw_image,
                 rgb.width(),
                 rgb.height(),
                 mpic::lz::CompressionLevel::Best,
             )
             .expect("cannot write output");
-            std::fs::write(&output, output_buf).expect("cannot write output");
+            open().write_all(&output_buf).expect("cannot write output");
         }
         Format::Raw => {
             let rgb = dynamic_image.to_rgb8();
             let raw_image = rgb.as_raw();
-            std::fs::write(&output, raw_image).expect("cannot write output");
+            open().write_all(&raw_image).expect("cannot write output");
         }
     }
 }
@@ -92,6 +147,10 @@ fn usage() -> ! {
     let arg = args.next().unwrap();
     let path = Path::new(&arg);
     let lpc = path.file_name().unwrap();
-    eprintln!("usage: {} INFILE [OUTFILE]", lpc.to_str().unwrap());
+    let option = if cfg!(feature = "v2") { " [--v2]" } else { "" };
+    eprintln!(
+        "usage: {} [--force]{option} INFILE [OUTFILE]",
+        lpc.to_str().unwrap()
+    );
     exit(1);
 }

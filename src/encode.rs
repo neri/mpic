@@ -1,4 +1,3 @@
-#[cfg(feature = "alloc")]
 use crate::lz::CompressionLevel;
 use crate::{chunk::UNCOMPRESSED_SIZE, color::*, *};
 use heapless::Vec;
@@ -62,80 +61,85 @@ impl Encoder {
         width: u32,
         height: u32,
         level: CompressionLevel,
-        mut writer: F,
+        writer: F,
     ) -> Result<(), EncodeError>
     where
         F: FnMut(&[u8]),
     {
-        if data.len() < (width as usize * height as usize * 3) {
+        let header = FileHeader::new(width, height).ok_or(EncodeError::InvalidInput)?;
+        Self::encode_image(data, header, level, writer)
+    }
+
+    /// Encode RGB888 as full-range V2, choosing the smallest payload per 8×8 block.
+    /// The compression level controls the LZ search. Ties prefer legacy coding.
+    #[cfg(all(feature = "v2", feature = "alloc"))]
+    pub fn encode_v2(
+        data: &[u8],
+        width: u32,
+        height: u32,
+        level: CompressionLevel,
+    ) -> Result<alloc::vec::Vec<u8>, EncodeError> {
+        let mut vec = alloc::vec::Vec::new();
+        Self::encode_to_writer_v2(data, width, height, level, |v| vec.extend_from_slice(v))?;
+        Ok(vec)
+    }
+
+    /// Stream full-range V2 from RGB888. Without `alloc`, all levels use the fast LZ search.
+    #[cfg(feature = "v2")]
+    pub fn encode_to_writer_v2<F: FnMut(&[u8])>(
+        data: &[u8],
+        width: u32,
+        height: u32,
+        level: CompressionLevel,
+        writer: F,
+    ) -> Result<(), EncodeError> {
+        let mut header = FileHeader::new(width, height).ok_or(EncodeError::InvalidInput)?;
+        header.version = Version::V2;
+        Self::encode_image(data, header, level, writer)
+    }
+
+    fn encode_image<F: FnMut(&[u8])>(
+        data: &[u8],
+        header: FileHeader,
+        level: CompressionLevel,
+        mut writer: F,
+    ) -> Result<(), EncodeError> {
+        let width = header.info().width() as usize;
+        let height = header.info().height() as usize;
+        if data.len() / 3 < width * height {
             return Err(EncodeError::InvalidInput);
         }
-        let header = FileHeader::new(width, height).ok_or(EncodeError::InvalidInput)?;
         writer(header.bytes());
-
-        let w8 = width & !7;
-        let h8 = height & !7;
-        let w7 = width & 7;
-        let h7 = height & 7;
-
-        for y8 in (0..h8).step_by(8) {
-            for x8 in (0..w8).step_by(8) {
-                let mut buf_y = [0u8; 64];
-                let mut buf_u = [0u8; 64];
-                let mut buf_v = [0u8; 64];
-                for index in 0..64 {
-                    let x7 = index & 7;
-                    let y7 = index >> 3;
-                    let offset = ((y8 as usize + y7) * width as usize + x8 as usize + x7) * 3;
-
-                    let r = data[offset + 0];
-                    let g = data[offset + 1];
-                    let b = data[offset + 2];
-                    let yuv = MpicYuv666::from_rgb(MpicRgb888::new(r, g, b));
-                    buf_y[index] = yuv.y;
-                    buf_u[index] = yuv.u;
-                    buf_v[index] = yuv.v;
-                }
-                let block = Self::encode_chunk(&buf_y, &buf_u, &buf_v, level);
-                writer(&[block.len() as u8]);
-                writer(block.as_slice());
-            }
-            if w7 > 0 {
-                let block = Self::_encode_edge(data, width, w8, y8, w7, 8, level);
-                writer(&[block.len() as u8]);
-                writer(block.as_slice());
+        for y in (0..height).step_by(8) {
+            for x in (0..width).step_by(8) {
+                let offset = (y * width + x) * 3;
+                let samples = Self::read_block(
+                    &data[offset..],
+                    width,
+                    (width - x).min(8),
+                    (height - y).min(8),
+                    header.version(),
+                );
+                let (tag, block) = Self::encode_block(&samples, level, header.version());
+                writer(&[tag]);
+                writer(&block);
             }
         }
-        if h7 > 0 {
-            for x8 in (0..w8).step_by(8) {
-                let block = Self::_encode_edge(data, width, x8, h8, 8, h7, level);
-                writer(&[block.len() as u8]);
-                writer(block.as_slice());
-            }
-            if w7 > 0 {
-                let block = Self::_encode_edge(data, width, w8, h8, w7, h7, level);
-                writer(&[block.len() as u8]);
-                writer(block.as_slice());
-            }
-        }
-
         Ok(())
     }
 
     #[inline]
-    fn _encode_edge(
+    fn read_block(
         data: &[u8],
-        width: u32,
-        x8: u32,
-        y8: u32,
-        w7: u32,
-        h7: u32,
-        level: CompressionLevel,
-    ) -> Vec<u8, 128> {
-        let w7 = w7 as usize;
-        let h7 = h7 as usize;
-        assert!(w7 > 0 && w7 <= 8);
-        assert!(h7 > 0 && h7 <= 8);
+        width: usize,
+        w7: usize,
+        h7: usize,
+        _version: Version,
+    ) -> [u8; UNCOMPRESSED_SIZE] {
+        #[cfg(feature = "v2")]
+        if _version == Version::V2 {
+            return Self::read_full_range(data, width, w7, h7);
+        }
 
         let w1 = w7 & 1;
         let h1 = h7 & 1;
@@ -146,8 +150,8 @@ impl Encoder {
         for y7 in 0..h7 {
             for x7 in 0..w7 {
                 let index = y7 * 8 + x7;
-                let offset = ((y8 as usize + y7) * width as usize + x8 as usize + x7) * 3;
-                let r = data[offset + 0];
+                let offset = (y7 * width + x7) * 3;
+                let r = data[offset];
                 let g = data[offset + 1];
                 let b = data[offset + 2];
                 let yuv = MpicYuv666::from_rgb(MpicRgb888::new(r, g, b));
@@ -186,7 +190,47 @@ impl Encoder {
             }
         }
 
-        Self::encode_chunk(&buf_y, &buf_u, &buf_v, level)
+        Self::legacy_samples(&buf_y, &buf_u, &buf_v)
+    }
+
+    #[cfg(feature = "v2")]
+    fn read_full_range(
+        data: &[u8],
+        stride: usize,
+        width: usize,
+        height: usize,
+    ) -> [u8; UNCOMPRESSED_SIZE] {
+        let mut samples = [0; UNCOMPRESSED_SIZE];
+        let pixel = |x: usize, y: usize| {
+            let i = (y * stride + x) * 3;
+            MpicRgb888::new(data[i], data[i + 1], data[i + 2])
+        };
+        for y in (0..8).step_by(2) {
+            for x in (0..8).step_by(2) {
+                // Replicate odd edges inside a cell. Entirely padded cells
+                // use the block's top-left pixel, as in V1.
+                let cell = if x >= width || y >= height {
+                    [pixel(0, 0); 4]
+                } else {
+                    let right = (x + 1).min(width - 1);
+                    let bottom = (y + 1).min(height - 1);
+                    [
+                        pixel(x, y),
+                        pixel(right, y),
+                        pixel(x, bottom),
+                        pixel(right, bottom),
+                    ]
+                };
+                let (luma, u, v) = full_range_cell(cell);
+                let i = y * 8 + x;
+                samples[i..i + 2].copy_from_slice(&luma[..2]);
+                samples[i + 8..i + 10].copy_from_slice(&luma[2..]);
+                let uv = y / 2 * 4 + x / 2;
+                samples[64 + uv] = u;
+                samples[80 + uv] = v;
+            }
+        }
+        samples
     }
 
     /// Encode a single chunk of YUV data to MPIC format. (intend for internal use)
@@ -196,38 +240,39 @@ impl Encoder {
         buf_v: &[u8; 64],
         level: CompressionLevel,
     ) -> Vec<u8, 128> {
+        Self::encode_block(
+            &Self::legacy_samples(buf_y, buf_u, buf_v),
+            level,
+            Version::V1,
+        )
+        .1
+    }
+
+    fn legacy_samples(
+        buf_y: &[u8; 64],
+        buf_u: &[u8; 64],
+        buf_v: &[u8; 64],
+    ) -> [u8; UNCOMPRESSED_SIZE] {
         let mut buf = [0; UNCOMPRESSED_SIZE];
-        for i in 0..64 {
-            buf[i] = buf_y[i];
+        let (u, v) = mosaic_uv(buf_u, buf_v);
+        buf[..64].copy_from_slice(buf_y);
+        buf[64..80].copy_from_slice(&u);
+        buf[80..].copy_from_slice(&v);
+        buf
+    }
+
+    fn encode_block(
+        buf: &[u8; UNCOMPRESSED_SIZE],
+        level: CompressionLevel,
+        _version: Version,
+    ) -> (u8, Vec<u8, 128>) {
+        let mut vec = Vec::new();
+        chunk::compress(buf, &mut vec, level);
+        #[cfg(feature = "v2")]
+        if _version == Version::V2 && delta::try_improve(buf, &mut vec) {
+            return (delta::FLAG | vec.len() as u8, vec);
         }
-
-        let (buf_u, buf_v) = mosaic_uv(buf_u, buf_v);
-
-        for i in 0..16 {
-            buf[64 + i] = buf_u[i];
-        }
-        for i in 0..16 {
-            buf[80 + i] = buf_v[i];
-        }
-
-        let mut vec = Vec::<u8, 128>::new();
-        chunk::compress(&buf, &mut vec, level);
-
-        #[cfg(test)]
-        {
-            let mut unpacked = Vec::<u8, UNCOMPRESSED_SIZE>::new();
-            let result = chunk::decompress(vec.as_slice(), &mut unpacked);
-            if result.is_none() || unpacked.as_slice() != buf.as_slice() {
-                panic!(
-                    "DECODE FAILED.\nEXPECTED:\n{:02x?}\nPACKED:\n{:02x?}\nUNPACKED:\n{:02x?}\n",
-                    buf.as_slice(),
-                    vec.as_slice(),
-                    unpacked.as_slice(),
-                );
-            }
-        }
-
-        vec
+        (vec.len() as u8, vec)
     }
 }
 

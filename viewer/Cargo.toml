@@ -5,6 +5,10 @@ version = "0.1.0"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[features]
+default = ["v2"]
+v2 = ["mpic/v2"]
+
 [dependencies]
 embedded-graphics = { version = "0.8" }
 embedded-graphics-simulator = { version = "0.8" }
