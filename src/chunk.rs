@@ -1,6 +1,8 @@
+#[cfg(feature = "alloc")]
 use crate::lz::lazy::*;
 use crate::lz::*;
 use crate::*;
+#[cfg(feature = "alloc")]
 use core::convert::Infallible;
 
 /// 8bit uncompressed chunk size
@@ -23,15 +25,10 @@ pub(crate) fn compress(
     output: &mut Vec<u8, 128>,
     level: CompressionLevel,
 ) {
-    // if true {
-    //     output.extend_from_slice(src).unwrap();
-    //     return;
-    // }
-
-    if cfg!(feature = "alloc") && level != CompressionLevel::Fast {
-        compress_lazy(src, output, level);
-    } else {
-        compress_fast(src, output);
+    match level {
+        #[cfg(feature = "alloc")]
+        CompressionLevel::Default | CompressionLevel::Best => compress_lazy(src, output, level),
+        _ => compress_fast(src, output),
     }
 
     // If compression does not reduce size much, switch to compaction
@@ -195,6 +192,7 @@ pub(crate) fn compress_lazy(
         .unwrap();
 }
 
+#[cfg(feature = "alloc")]
 /// Returns the best compressed data among candidates.
 #[inline]
 fn best_size(candidates: &[Vec<u8, 128>]) -> Vec<u8, 128> {
@@ -223,6 +221,7 @@ fn emit_match(output: &mut Vec<u8, 128>, matches: Match) -> Option<usize> {
     }
 }
 
+#[cfg(feature = "alloc")]
 #[inline]
 fn weight(matches: &Match) -> usize {
     let len = matches.len.get();

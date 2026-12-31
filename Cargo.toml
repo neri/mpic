@@ -26,6 +26,7 @@ default = ["std"]
 alloc = []
 embedded = ["embedded-graphics"]
 std = ["alloc"]
+v2 = []
 
 [dependencies]
 embedded-graphics = { version = "0.8", optional = true }
@@ -34,5 +35,10 @@ heapless = { version = "0.9" }
 [workspace]
 members = [
     "cli",
+    "inspect",
     "viewer",
 ]
+
+[[example]]
+name = "wasm_decoder"
+crate-type = ["cdylib"]

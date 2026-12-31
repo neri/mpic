@@ -1,5 +1,6 @@
 //! Lempel-Ziv (LZ) compression algorithm supports
 use core::num::NonZero;
+#[cfg(feature = "alloc")]
 pub mod lazy;
 
 /// Computes the length of the longest match between `src[lhs..]` and `src[rhs..]`, up to `max_len`.

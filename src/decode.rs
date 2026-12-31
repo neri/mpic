@@ -5,10 +5,41 @@ use heapless::Vec;
 #[cfg(feature = "embedded")]
 use embedded_graphics::{prelude::*, primitives::Rectangle};
 
+type Planes = ([u8; 64], [u8; 64], [u8; 64]);
+
+type Samples = Vec<u8, UNCOMPRESSED_SIZE>;
+
+#[cfg(feature = "alloc")]
+fn allocate_output(len: usize) -> Result<alloc::vec::Vec<u8>, DecodeError> {
+    let mut output = alloc::vec::Vec::new();
+    output
+        .try_reserve_exact(len)
+        .map_err(|_| DecodeError::AllocationFailed)?;
+    output.resize(len, 0);
+    Ok(output)
+}
+
+#[cfg(all(test, feature = "alloc"))]
+#[test]
+fn output_exceeding_allocation_limit_returns_error() {
+    assert_eq!(
+        allocate_output(isize::MAX as usize + 1),
+        Err(DecodeError::AllocationFailed)
+    );
+}
+
+enum Payload<'a> {
+    Legacy(&'a [u8]),
+    #[cfg(feature = "v2")]
+    Delta(&'a [u8]),
+}
+
 /// Decoder for MPIC format.
 pub struct Decoder<'a, T> {
     blob: &'a [u8],
     info: ImageInfo,
+    #[cfg(feature = "v2")]
+    version: Version,
     _phantom: PhantomData<T>,
 }
 
@@ -26,6 +57,8 @@ impl<'a, T> Decoder<'a, T> {
         Some(Self {
             blob,
             info,
+            #[cfg(feature = "v2")]
+            version: header.version(),
             _phantom: PhantomData,
         })
     }
@@ -38,295 +71,226 @@ impl<'a, T> Decoder<'a, T> {
 
     /// Decode the MPIC data to a vector of bytes in RGB888 format (3 bytes per pixel).
     ///
-    /// Returns an error if the data is invalid.
+    /// Returns an error if the data is invalid or the output cannot be allocated.
     #[cfg(feature = "alloc")]
     pub fn decode(&self) -> Result<alloc::vec::Vec<u8>, DecodeError> {
-        let width = self.info().width() as usize;
-        let height = self.info().height() as usize;
-        let vec_size = width * height * 3;
-        let mut vec = alloc::vec::Vec::with_capacity(vec_size);
-        vec.resize(vec_size, 0);
-        self.decode_to_slice(vec.as_mut()).map(|_| vec)
+        self.check_data_len()?;
+        let mut vec = allocate_output(self.output_len(3)?)?;
+        self.decode_to_slice(&mut vec)?;
+        Ok(vec)
     }
 
-    /// Decode the MPIC data to the given output buffer in RGB888 format (3 bytes per pixel).
-    ///
-    /// The output buffer should have a length of at least `width * height * 3` bytes, where `width` and `height` are the dimensions of the image.
-    ///
-    /// Returns an error if the data is invalid or if the output buffer is too small.
+    /// Decode to an RGB888 buffer of at least width × height × 3 bytes.
     pub fn decode_to_slice(&self, output: &mut [u8]) -> Result<(), DecodeError> {
-        let width = self.info().width() as usize;
-        let height = self.info().height() as usize;
-        let vec_size = width * height * 3;
-        if output.len() < vec_size {
-            return Err(DecodeError::InvalidInput);
-        }
+        self.decode_pixels::<3>(output)
+    }
 
-        let w8 = width & !7;
-        let h8 = height & !7;
-        let w7 = width & 7;
-        let h7 = height & 7;
+    /// Decode to RGBA8888 with opaque alpha.
+    ///
+    /// Returns an error if the data is invalid or the output cannot be allocated.
+    #[cfg(feature = "alloc")]
+    pub fn decode_rgba(&self) -> Result<alloc::vec::Vec<u8>, DecodeError> {
+        self.check_data_len()?;
+        let mut vec = allocate_output(self.output_len(4)?)?;
+        self.decode_pixels::<4>(&mut vec)?;
+        Ok(vec)
+    }
 
-        let mut cursor = size_of::<FileHeader>();
-        for y8 in (0..h8).step_by(8) {
-            for x8 in (0..w8).step_by(8) {
-                let len = *self.blob.get(cursor).ok_or(DecodeError::InvalidData)? as usize;
-                let src = self
-                    .blob
-                    .get(cursor + 1..cursor + len + 1)
-                    .ok_or(DecodeError::InvalidData)?;
-                Self::decode_chunk(src).map(|(buf_y, buf_u, buf_v)| {
-                    for y7 in 0..8 {
-                        for x7 in 0..8 {
-                            let y = buf_y[(y7 * 8 + x7) as usize];
-                            let u = buf_u[(y7 * 8 + x7) as usize];
-                            let v = buf_v[(y7 * 8 + x7) as usize];
-                            let rgb = MpicRgb666::from_yuv(MpicYuv666::new(y, u, v));
-
-                            let index = (x8 + x7 + (y8 + y7) * width) * 3;
-                            output[index] = rgb.r8();
-                            output[index + 1] = rgb.g8();
-                            output[index + 2] = rgb.b8();
-                        }
-                    }
-                })?;
-                cursor += len + 1;
-            }
-            if w7 > 0 {
-                cursor += self._decode_edge(output, cursor, width, w8, y8, w7, 8)?;
-            }
-        }
-        if h7 > 0 {
-            for x8 in (0..w8).step_by(8) {
-                cursor += self._decode_edge(output, cursor, width, x8, h8, 8, h7)?;
-            }
-            if w7 > 0 {
-                self._decode_edge(output, cursor, width, w8, h8, w7, h7)?;
-            }
+    /// Reject blobs too short for their dimensions before allocating a frame.
+    /// Every block needs at least a tag and the smallest payload.
+    #[cfg(feature = "alloc")]
+    fn check_data_len(&self) -> Result<(), DecodeError> {
+        let blocks =
+            self.info.width().div_ceil(8) as usize * self.info.height().div_ceil(8) as usize;
+        let data_len = self.blob.len() - size_of::<FileHeader>();
+        if data_len / (1 + chunk::MINIMAL_COMPRESSED_SIZE) < blocks {
+            return Err(DecodeError::InvalidData);
         }
         Ok(())
     }
 
-    #[inline]
-    fn _decode_edge(
-        &self,
-        output: &mut [u8],
-        cursor: usize,
-        width: usize,
-        x8: usize,
-        y8: usize,
-        w7: usize,
-        h7: usize,
-    ) -> Result<usize, DecodeError> {
-        let len = *self.blob.get(cursor).ok_or(DecodeError::InvalidData)? as usize;
-        let src = self
-            .blob
-            .get(cursor + 1..cursor + len + 1)
-            .ok_or(DecodeError::InvalidData)?;
-        Self::decode_chunk(src).map(|(buf_y, buf_u, buf_v)| {
-            for y7 in 0..h7 {
-                for x7 in 0..w7 {
-                    let y = buf_y[(y7 * 8 + x7) as usize];
-                    let u = buf_u[(y7 * 8 + x7) as usize];
-                    let v = buf_v[(y7 * 8 + x7) as usize];
-                    let rgb = MpicRgb666::from_yuv(MpicYuv666::new(y, u, v));
-
-                    let index = (x8 + x7 + (y8 + y7) * width) * 3;
-                    output[index] = rgb.r8();
-                    output[index + 1] = rgb.g8();
-                    output[index + 2] = rgb.b8();
-                }
-            }
-        })?;
-
-        Ok(len + 1)
+    fn output_len(&self, channels: usize) -> Result<usize, DecodeError> {
+        (self.info.width() as usize)
+            .checked_mul(self.info.height() as usize)
+            .and_then(|pixels| pixels.checked_mul(channels))
+            .ok_or(DecodeError::InvalidInput)
     }
 
-    /// Decode the MPIC data to a vector of bytes in RGBA8888 format (4 bytes per pixel).
-    #[cfg(feature = "alloc")]
-    pub fn decode_rgba(&self) -> Result<alloc::vec::Vec<u8>, DecodeError> {
-        let width = self.info().width() as usize;
-        let height = self.info().height() as usize;
-        let vec_size = width * height * 4;
-        let mut vec = alloc::vec::Vec::with_capacity(vec_size);
-        vec.resize(vec_size, 0);
+    /// Decode into at least width × height RGB565 words in row-major order.
+    /// Each native u16 has red in its five most significant bits.
+    pub fn decode_to_rgb565(&self, output: &mut [u16]) -> Result<(), DecodeError> {
+        let len = self.output_len(1)?;
+        let mut rest = output.get_mut(..len).ok_or(DecodeError::InvalidInput)?;
+        let mut rows = self.rgb565_rows();
+        while !rest.is_empty() {
+            let count = rows.decode_next(rest)?;
+            rest = &mut rest[count * self.info.width() as usize..];
+        }
+        Ok(())
+    }
 
-        let w8 = width & !7;
-        let h8 = height & !7;
-        let w7 = width & 7;
-        let h7 = height & 7;
+    /// Read RGB565 in bands of up to eight rows without allocating a frame.
+    ///
+    /// ```
+    /// # fn draw(decoder: &mpic::Decoder<'_, ()>, send: impl Fn(&[u16])) -> Result<(), mpic::DecodeError> {
+    /// let width = decoder.info().width() as usize;
+    /// let mut buffer = [0u16; 320 * 8]; // for images up to 320 pixels wide
+    /// let mut rows = decoder.rgb565_rows();
+    /// loop {
+    ///     let count = rows.decode_next(&mut buffer)?;
+    ///     if count == 0 { break; }
+    ///     send(&buffer[..width * count]);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn rgb565_rows(&self) -> Rgb565Rows<'_, 'a, T> {
+        Rgb565Rows {
+            decoder: self,
+            cursor: size_of::<FileHeader>(),
+            y: 0,
+        }
+    }
 
+    fn decode_pixels<const CHANNELS: usize>(&self, output: &mut [u8]) -> Result<(), DecodeError> {
+        if output.len() < self.output_len(CHANNELS)? {
+            return Err(DecodeError::InvalidInput);
+        }
+        let width = self.info.width() as usize;
+        let height = self.info.height() as usize;
         let mut cursor = size_of::<FileHeader>();
-        for y8 in (0..h8).step_by(8) {
-            for x8 in (0..w8).step_by(8) {
-                let len = *self.blob.get(cursor).ok_or(DecodeError::InvalidData)? as usize;
-                let src = self
-                    .blob
-                    .get(cursor + 1..cursor + len + 1)
-                    .ok_or(DecodeError::InvalidData)?;
-                Self::decode_chunk(src).map(|(buf_y, buf_u, buf_v)| {
-                    for y7 in 0..8 {
-                        for x7 in 0..8 {
-                            let y = buf_y[(y7 * 8 + x7) as usize];
-                            let u = buf_u[(y7 * 8 + x7) as usize];
-                            let v = buf_v[(y7 * 8 + x7) as usize];
-                            let rgb = MpicRgb666::from_yuv(MpicYuv666::new(y, u, v));
+        for y in (0..height).step_by(8) {
+            self.decode_band(&mut cursor, (height - y).min(8), |index, rgb| {
+                let dst = (y * width + index) * CHANNELS;
+                output[dst..dst + 3].copy_from_slice(&[rgb.r8(), rgb.g8(), rgb.b8()]);
+                if CHANNELS == 4 {
+                    output[dst + 3] = 255;
+                }
+            })?;
+        }
+        Ok(())
+    }
 
-                            let index = (x8 + x7 + (y8 + y7) * width) * 4;
-                            vec[index] = rgb.r8();
-                            vec[index + 1] = rgb.g8();
-                            vec[index + 2] = rgb.b8();
-                            vec[index + 3] = u8::MAX;
-                        }
+    fn decode_band(
+        &self,
+        cursor: &mut usize,
+        height: usize,
+        mut write: impl FnMut(usize, MpicRgb666),
+    ) -> Result<(), DecodeError> {
+        let width = self.info.width() as usize;
+        for x in (0..width).step_by(8) {
+            let samples = Self::unpack(self.next_chunk(cursor)?)?;
+            self.convert(&samples, (width - x).min(8), height, |col, row, rgb| {
+                write(row * width + x + col, rgb);
+            });
+        }
+        Ok(())
+    }
+
+    fn convert(
+        &self,
+        samples: &Samples,
+        width: usize,
+        height: usize,
+        mut write: impl FnMut(usize, usize, MpicRgb666),
+    ) {
+        #[cfg(feature = "v2")]
+        let full = self.version == Version::V2;
+        #[cfg(not(feature = "v2"))]
+        let full = false;
+        for y in (0..height).step_by(2) {
+            for x in (0..width).step_by(2) {
+                let cell = y * 2 + x / 2;
+                let (u, v) = (samples[64 + cell], samples[80 + cell]);
+                #[cfg(feature = "v2")]
+                let chroma = if full {
+                    Chroma::full(u, v)
+                } else {
+                    Chroma::limited(u, v)
+                };
+                #[cfg(not(feature = "v2"))]
+                let chroma = Chroma::limited(u, v);
+                for row in y..(y + 2).min(height) {
+                    for col in x..(x + 2).min(width) {
+                        write(col, row, chroma.rgb(samples[row * 8 + col], full));
                     }
-                })?;
-                cursor += len + 1;
-            }
-            if w7 > 0 {
-                cursor +=
-                    self._decode_edge_rgba(vec.as_mut_slice(), cursor, width, w8, y8, w7, 8)?;
+                }
             }
         }
-        if h7 > 0 {
-            for x8 in (0..w8).step_by(8) {
-                cursor +=
-                    self._decode_edge_rgba(vec.as_mut_slice(), cursor, width, x8, h8, 8, h7)?;
-            }
-            if w7 > 0 {
-                self._decode_edge_rgba(vec.as_mut_slice(), cursor, width, w8, h8, w7, h7)?;
-            }
-        }
+    }
 
+    // Validate the tag even when the renderer will skip the payload.
+    fn next_chunk(&self, cursor: &mut usize) -> Result<Payload<'a>, DecodeError> {
+        let tag = *self.blob.get(*cursor).ok_or(DecodeError::InvalidData)?;
+        let len = match tag {
+            0x05..=0x48 | 0x60 => tag,
+            #[cfg(feature = "v2")]
+            0x85..=0xc7 if self.version == Version::V2 => tag & !delta::FLAG,
+            _ => return Err(DecodeError::InvalidData),
+        };
+        let start = *cursor + 1;
+        let src = self.blob[start..]
+            .get(..len as usize)
+            .ok_or(DecodeError::InvalidData)?;
+        *cursor = start + src.len();
+        #[cfg(feature = "v2")]
+        if tag & delta::FLAG != 0 {
+            return Ok(Payload::Delta(src));
+        }
+        Ok(Payload::Legacy(src))
+    }
+
+    /// Decode a legacy payload without the length byte. Delta payloads require the V2 tag.
+    pub fn decode_chunk(src: &[u8]) -> Result<Planes, DecodeError> {
+        let samples = Self::unpack(Payload::Legacy(src))?;
+        Ok((
+            samples[..64].try_into().unwrap(),
+            demosaic_uv(samples[64..80].try_into().unwrap()),
+            demosaic_uv(samples[80..].try_into().unwrap()),
+        ))
+    }
+
+    fn unpack(payload: Payload<'_>) -> Result<Samples, DecodeError> {
+        let mut vec = Vec::<u8, UNCOMPRESSED_SIZE>::new();
+        match payload {
+            Payload::Legacy(src) => chunk::decompress(src, &mut vec),
+            #[cfg(feature = "v2")]
+            Payload::Delta(src) => delta::unpack(src, &mut vec),
+        }
+        .ok_or(DecodeError::InvalidData)?;
+
+        if vec.len() != UNCOMPRESSED_SIZE {
+            return Err(DecodeError::InvalidData);
+        }
         Ok(vec)
     }
+}
 
-    fn _decode_edge_rgba(
-        &self,
-        output: &mut [u8],
-        cursor: usize,
-        width: usize,
-        x8: usize,
-        y8: usize,
-        w7: usize,
-        h7: usize,
-    ) -> Result<usize, DecodeError> {
-        let len = *self.blob.get(cursor).ok_or(DecodeError::InvalidData)? as usize;
-        let src = self
-            .blob
-            .get(cursor + 1..cursor + len + 1)
-            .ok_or(DecodeError::InvalidData)?;
-        Self::decode_chunk(src).map(|(buf_y, buf_u, buf_v)| {
-            for y7 in 0..h7 {
-                for x7 in 0..w7 {
-                    let y = buf_y[(y7 * 8 + x7) as usize];
-                    let u = buf_u[(y7 * 8 + x7) as usize];
-                    let v = buf_v[(y7 * 8 + x7) as usize];
-                    let rgb = MpicRgb666::from_yuv(MpicYuv666::new(y, u, v));
+/// Sequential RGB565 decoder returned by [`Decoder::rgb565_rows`].
+pub struct Rgb565Rows<'d, 'a, T> {
+    decoder: &'d Decoder<'a, T>,
+    cursor: usize,
+    y: usize,
+}
 
-                    let index = (x8 + x7 + (y8 + y7) * width) * 4;
-                    output[index] = rgb.r8();
-                    output[index + 1] = rgb.g8();
-                    output[index + 2] = rgb.b8();
-                    output[index + 3] = u8::MAX;
-                }
-            }
+impl<T> Rgb565Rows<'_, '_, T> {
+    /// Write up to eight tightly packed rows and return the number of rows,
+    /// or zero at end of image. Provide width × min(8, remaining rows) words.
+    /// On error the cursor stays at the same band. Discard partial output.
+    pub fn decode_next(&mut self, output: &mut [u16]) -> Result<usize, DecodeError> {
+        let rows = (self.decoder.info.height() as usize - self.y).min(8);
+        if rows == 0 {
+            return Ok(0);
+        }
+        if output.len() < rows * self.decoder.info.width() as usize {
+            return Err(DecodeError::InvalidInput);
+        }
+        let mut cursor = self.cursor;
+        self.decoder.decode_band(&mut cursor, rows, |index, rgb| {
+            output[index] = rgb.into_rgb565();
         })?;
-
-        Ok(len + 1)
-    }
-
-    #[allow(dead_code)]
-    fn decode_sub_image<F, E>(
-        &self,
-        left: i32,
-        top: i32,
-        width: u32,
-        height: u32,
-        mut draw_block: F,
-    ) -> Result<(), E>
-    where
-        F: FnMut(u32, u32, u32, u32, &[u8; 64], &[u8; 64], &[u8; 64]) -> Result<(), E>,
-    {
-        let mut cursor = size_of::<FileHeader>();
-        let image_width = self.info().width();
-        let image_height = self.info().height();
-
-        let mut left = left;
-        let mut top = top;
-        let mut right = left + width as i32;
-        let mut bottom = top + height as i32;
-        if left < 0 {
-            right += left;
-            left = 0;
-        }
-        if top < 0 {
-            bottom += top;
-            top = 0;
-        }
-        let right = image_width.min(right as u32);
-        let bottom = image_height.min(bottom as u32);
-        let w8 = right & !7;
-        let h8 = bottom & !7;
-        let block_right = ceil_8(right);
-        let block_bottom = ceil_8(bottom);
-        let block_left = left as u32 & !7;
-        let block_top = top as u32 & !7;
-
-        let mut result = Ok(());
-        for y8 in (0..block_bottom).step_by(8) {
-            let h7 = if y8 == h8 { bottom & 7 } else { 8 };
-            for x8 in (0..image_width).step_by(8) {
-                let len = match self.blob.get(cursor) {
-                    Some(v) => *v as usize,
-                    None => return result,
-                };
-                if y8 >= block_top && x8 >= block_left && x8 <= block_right {
-                    let src = match self.blob.get(cursor + 1..cursor + len + 1) {
-                        Some(v) => v,
-                        None => return result,
-                    };
-                    let w7 = if x8 == w8 { right & 7 } else { 8 };
-                    match Self::decode_chunk(src).map(|(buf_y, buf_u, buf_v)| {
-                        match draw_block(x8, y8, w7, h7, &buf_y, &buf_u, &buf_v) {
-                            Ok(_) => (),
-                            Err(e) => result = Err(e),
-                        }
-                    }) {
-                        Ok(_) => (),
-                        Err(_) => break,
-                    }
-                    if result.is_err() {
-                        break;
-                    }
-                }
-                cursor += len + 1;
-            }
-        }
-        result
-    }
-
-    /// Decode a single chunk of MPIC data to YUV buffers. (intend for internal use)
-    pub fn decode_chunk(src: &[u8]) -> Result<([u8; 64], [u8; 64], [u8; 64]), DecodeError> {
-        let mut vec = Vec::<u8, UNCOMPRESSED_SIZE>::new();
-        chunk::decompress(src, &mut vec).ok_or(DecodeError::InvalidData)?;
-
-        let buf_y: &[u8; 64] = &vec[0..64]
-            .try_into()
-            .map_err(|_| DecodeError::InvalidData)?;
-
-        let buf_u = demosaic_uv(
-            &vec[64..80]
-                .try_into()
-                .map_err(|_| DecodeError::InvalidData)?,
-        );
-
-        let buf_v = demosaic_uv(
-            &vec[80..96]
-                .try_into()
-                .map_err(|_| DecodeError::InvalidData)?,
-        );
-
-        Ok((*buf_y, buf_u, buf_v))
+        self.cursor = cursor;
+        self.y += rows;
+        Ok(rows)
     }
 }
 
@@ -346,42 +310,36 @@ impl<T: PixelColor + From<MpicRgb666>> ImageDrawable for Decoder<'_, T> {
     where
         D: DrawTarget<Color = Self::Color>,
     {
-        let rect = target.bounding_box();
-        self.decode_sub_image(
-            rect.top_left.x,
-            rect.top_left.y,
-            rect.size.width,
-            rect.size.height,
-            |x8, y8, w7, h7, buf_y, buf_u, buf_v| {
-                let mut colors = heapless::Vec::<T, 64>::new();
-                if w7 == 8 && h7 == 8 {
-                    for index in 0..64 {
-                        let rgb = MpicRgb666::from(MpicYuv666::new(
-                            buf_y[index],
-                            buf_u[index],
-                            buf_v[index],
-                        ));
-                        let _ = colors.push(rgb.into());
-                    }
-                } else {
-                    for y7 in 0..h7 {
-                        for x7 in 0..w7 {
-                            let index = (y7 * 8 + x7) as usize;
-                            let rgb = MpicRgb666::from(MpicYuv666::new(
-                                buf_y[index],
-                                buf_u[index],
-                                buf_v[index],
-                            ));
-                            let _ = colors.push(rgb.into());
-                        }
-                    }
+        let visible = self.bounding_box().intersection(&target.bounding_box());
+        let Some(last) = visible.bottom_right() else {
+            return Ok(());
+        };
+        let mut cursor = size_of::<FileHeader>();
+        for y in (0..=last.y).step_by(8) {
+            for x in (0..self.info.width() as i32).step_by(8) {
+                let Ok(payload) = self.next_chunk(&mut cursor) else {
+                    return Ok(());
+                };
+                let block = Rectangle::new(Point::new(x, y), Size::new(8, 8));
+                let area = visible.intersection(&block);
+                if area.is_zero_sized() {
+                    continue;
                 }
+                let Ok(samples) = Self::unpack(payload) else {
+                    return Ok(());
+                };
+                let mut pixels = [MpicRgb666::new(0, 0, 0); 64];
+                self.convert(&samples, 8, 8, |col, row, rgb| pixels[row * 8 + col] = rgb);
                 target.fill_contiguous(
-                    &Rectangle::new(Point::new(x8 as i32, y8 as i32), Size::new(w7, h7)),
-                    colors,
-                )
-            },
-        )
+                    &area,
+                    area.points().map(|point| {
+                        let offset = point - block.top_left;
+                        pixels[(offset.y * 8 + offset.x) as usize].into()
+                    }),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn draw_sub_image<D>(&self, target: &mut D, area: &Rectangle) -> Result<(), D::Error>
@@ -407,9 +365,4 @@ pub(crate) fn demosaic_uv(data: &[u8; 16]) -> [u8; 64] {
         }
     }
     buf
-}
-
-#[inline(always)]
-const fn ceil_8(v: u32) -> u32 {
-    (v + 7) & !7
 }
