@@ -3,7 +3,7 @@
 use std::{
     env,
     fs::File,
-    io::{BufWriter, ErrorKind, Write},
+    io::{Cursor, ErrorKind, Write},
     path::{Path, PathBuf},
     process::exit,
 };
@@ -86,7 +86,8 @@ fn main() {
         Format::Raw => unreachable!(),
     };
 
-    // Reserve the destination atomically, including for image encoders.
+    // Create the destination only after encoding succeeds, so that a failure
+    // neither leaves an empty file behind nor truncates an existing one.
     let open = || {
         let result = if force {
             File::create(&output)
@@ -107,11 +108,13 @@ fn main() {
     };
     match output_format {
         Format::Image(format) => {
-            let mut writer = BufWriter::new(open());
+            let mut encoded = Cursor::new(Vec::new());
             dynamic_image
-                .write_to(&mut writer, format)
+                .write_to(&mut encoded, format)
+                .expect("cannot encode output");
+            open()
+                .write_all(encoded.get_ref())
                 .expect("cannot write output");
-            writer.flush().expect("cannot flush output");
         }
         Format::MPic => {
             let rgb = dynamic_image.to_rgb8();

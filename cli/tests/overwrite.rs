@@ -46,5 +46,11 @@ fn protects_existing_files_unless_forced() {
         assert!(run(&args).status.success());
         assert_eq!(fs::read(dir.join("photo.mpic")).unwrap()[8], 2);
     }
+    // The HDR encoder rejects RGB8. A failed encode must not touch the output.
+    assert!(!run(&["photo.png", "photo.hdr"]).status.success());
+    assert!(!dir.join("photo.hdr").exists());
+    fs::write(dir.join("photo.hdr"), b"keep").unwrap();
+    assert!(!run(&["--force", "photo.png", "photo.hdr"]).status.success());
+    assert_eq!(fs::read(dir.join("photo.hdr")).unwrap(), b"keep");
     fs::remove_dir_all(dir).unwrap();
 }

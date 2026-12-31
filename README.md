@@ -30,6 +30,8 @@ Simple Lossy Compression Image Format for Embedded Platforms
 
 ## Example Apps
 
+All three apps read MPIC V0, V1 and V2 files by default.
+
 ### `/cli`: Command Line File Converter
 
 - Example of a command line application that converts files in MPIC format and other formats such as PNG to each other
@@ -38,7 +40,7 @@ Simple Lossy Compression Image Format for Embedded Platforms
 $ cargo run -p cli INFILE OUTFILE
 ```
 
-Both sample apps read V0, V1 and V2 by default. Pass `--v2` to write V2 files. Without the flag, the CLI writes V0 or V1.
+Pass `--v2` to write V2 files. Without the flag, the CLI writes V0 or V1.
 
 ```sh
 $ cargo run -p cli -- --v2 input.png output.mpic
@@ -51,6 +53,16 @@ $ cargo run -p cli -- --v2 input.png output.mpic
 ```sh
 $ cargo run -p viewer -- FILE_NAME
 ```
+
+### `/inspect`: MPIC File Inspector
+
+Print the file header and list each 8×8 block's pixel coordinates, encoding, payload size and compression ratio.
+
+```sh
+$ cargo run -p inspect -- output.mpic
+```
+
+`Ratio` shows the payload size as a percentage of the uncompressed 96 bytes, excluding the one-byte tag. For example, a 48-byte payload shows as 50%.
 
 ## Other Apps
 

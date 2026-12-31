@@ -74,6 +74,30 @@ fn truncated_last_band_is_an_error() {
     }
 }
 
+#[cfg(feature = "alloc")]
+#[test]
+fn oversized_dimensions_are_rejected_before_allocation() {
+    // A header alone must not trigger a multi-gigabyte allocation.
+    let blob = b"\0mpi\xff\xff\xff\xff\x01";
+    let decoder = Decoder::<()>::new(blob).unwrap();
+    assert_eq!(decoder.decode(), Err(DecodeError::InvalidData));
+    assert_eq!(decoder.decode_rgba(), Err(DecodeError::InvalidData));
+}
+
+#[cfg(all(feature = "alloc", feature = "v2"))]
+#[test]
+fn smallest_possible_blocks_are_accepted() {
+    // Two blocks (9x8) of five-byte delta payloads sit exactly on the limit.
+    let mut blob = b"\0mpi\x09\0\x08\0\x02".to_vec();
+    for _ in 0..2 {
+        blob.extend([0x85, 0, 0, 0, 0, 0]);
+    }
+    let decode = |blob: &[u8]| Decoder::<()>::new(blob).unwrap().decode();
+    assert_eq!(decode(&blob).unwrap().len(), 9 * 8 * 3);
+    blob.pop();
+    assert_eq!(decode(&blob), Err(DecodeError::InvalidData));
+}
+
 #[cfg(feature = "embedded")]
 #[test]
 fn offscreen_chunk_tags_are_checked_before_skipping() {

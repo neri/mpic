@@ -74,6 +74,7 @@ impl<'a, T> Decoder<'a, T> {
     /// Returns an error if the data is invalid or the output cannot be allocated.
     #[cfg(feature = "alloc")]
     pub fn decode(&self) -> Result<alloc::vec::Vec<u8>, DecodeError> {
+        self.check_data_len()?;
         let mut vec = allocate_output(self.output_len(3)?)?;
         self.decode_to_slice(&mut vec)?;
         Ok(vec)
@@ -89,9 +90,23 @@ impl<'a, T> Decoder<'a, T> {
     /// Returns an error if the data is invalid or the output cannot be allocated.
     #[cfg(feature = "alloc")]
     pub fn decode_rgba(&self) -> Result<alloc::vec::Vec<u8>, DecodeError> {
+        self.check_data_len()?;
         let mut vec = allocate_output(self.output_len(4)?)?;
         self.decode_pixels::<4>(&mut vec)?;
         Ok(vec)
+    }
+
+    /// Reject blobs too short for their dimensions before allocating a frame.
+    /// Every block needs at least a tag and the smallest payload.
+    #[cfg(feature = "alloc")]
+    fn check_data_len(&self) -> Result<(), DecodeError> {
+        let blocks =
+            self.info.width().div_ceil(8) as usize * self.info.height().div_ceil(8) as usize;
+        let data_len = self.blob.len() - size_of::<FileHeader>();
+        if data_len / (1 + chunk::MINIMAL_COMPRESSED_SIZE) < blocks {
+            return Err(DecodeError::InvalidData);
+        }
+        Ok(())
     }
 
     fn output_len(&self, channels: usize) -> Result<usize, DecodeError> {
